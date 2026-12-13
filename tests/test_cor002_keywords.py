@@ -158,3 +158,20 @@ def test_credentials_checked_before_keywords(client):
     res = post(client, "/api/volume", {"keywords": "bad", "location_code": 2840})
     assert res.status_code == 400
     assert res.get_json() == {"error": "Enter your DataForSEO login and API password"}
+
+
+@pytest.mark.parametrize("path", ["/api/volume", "/api/discover"])
+@pytest.mark.parametrize("code", ["Thailand", "123.1", 123.1, True, 0, -1, "0", None, [], {}, " "])
+def test_invalid_location_rejected_before_provider(client, captured_post, path, code):
+    response = post(client, path, {**BASE, "keywords": ["tea"], "location_code": code})
+    assert response.status_code == 400
+    assert response.get_json()["error"]
+    assert captured_post == []
+
+
+@pytest.mark.parametrize("path", ["/api/volume", "/api/discover"])
+@pytest.mark.parametrize("code", [2840, " 2840 "])
+def test_location_sent_as_integer(client, captured_post, path, code):
+    response = post(client, path, {**BASE, "keywords": ["tea"], "location_code": code})
+    assert response.status_code == 200
+    assert captured_post[0]["payload"][0]["location_code"] == 2840

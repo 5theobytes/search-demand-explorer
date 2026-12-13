@@ -81,6 +81,19 @@ def clean_keywords(body, limit, limit_message, empty_message):
     return keywords
 
 
+def clean_location_code(body):
+    code = body.get("location_code")
+    if isinstance(code, str):
+        code = code.strip()
+        if code.isascii() and code.isdecimal():
+            code = int(code)
+    if not code:
+        raise ValueError("Select a location")
+    if isinstance(code, bool) or not isinstance(code, int) or code <= 0:
+        raise ValueError("Use a positive integer for location_code")
+    return code
+
+
 def dataforseo_credentials(body):
     login = str(body.get("login", "")).strip()
     password = str(body.get("password", "")).strip()
@@ -555,16 +568,13 @@ def volume():
             limit_message="A volume request supports at most 1000 keywords",
             empty_message="Enter at least one keyword",
         )
+        location_code = clean_location_code(body)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    location_code = body.get("location_code")
     language_code = str(body.get("language_code", "")).strip()
 
-    if not location_code:
-        return jsonify({"error": "Select a location"}), 400
-
-    task = {"keywords": keywords, "location_code": int(location_code), "sort_by": "search_volume"}
+    task = {"keywords": keywords, "location_code": location_code, "sort_by": "search_volume"}
     if language_code:
         task["language_code"] = language_code
 
@@ -599,15 +609,13 @@ def discover():
             limit_message="A discovery run supports at most 200 seed keywords",
             empty_message="Enter at least one seed keyword",
         )
+        location_code = clean_location_code(body)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
-    location_code = body.get("location_code")
     language_code = str(body.get("language_code", "")).strip()
     sources = body.get("sources") or ["google_ads"]
     sources = [str(x) for x in sources]
-    if not location_code:
-        return jsonify({"error": "Select a location"}), 400
 
     try:
         limit = max(10, min(5000, int(body.get("limit", 200))))
@@ -699,7 +707,7 @@ def discover():
         if "google_ads" in sources:
             for start in range(0, len(seeds), 20):
                 chunk = seeds[start:start + 20]
-                task = {"keywords": chunk, "location_code": int(location_code), "sort_by": "search_volume"}
+                task = {"keywords": chunk, "location_code": location_code, "sort_by": "search_volume"}
                 if language_code:
                     task["language_code"] = language_code
                 data = discover_post("keywords_data/google_ads/keywords_for_keywords/live", [task])
@@ -715,7 +723,7 @@ def discover():
         if "labs_ideas" in sources:
             task = {
                 "keywords": seeds[:200],
-                "location_code": int(location_code),
+                "location_code": location_code,
                 "limit": min(limit, 1000),
                 "order_by": ["keyword_info.search_volume,desc"],
                 "include_serp_info": False,
@@ -739,7 +747,7 @@ def discover():
             for seed in seeds:
                 task = {
                     "keyword": seed,
-                    "location_code": int(location_code),
+                    "location_code": location_code,
                     "limit": per_seed_limit,
                     "exact_match": False,
                     "include_serp_info": False,
@@ -763,7 +771,7 @@ def discover():
             for seed in seeds:
                 task = {
                     "keyword": seed,
-                    "location_code": int(location_code),
+                    "location_code": location_code,
                     "depth": related_depth,
                     "limit": per_seed_limit,
                     "include_seed_keyword": False,
@@ -790,7 +798,7 @@ def discover():
             for seed in seeds:
                 task = {
                     "keyword": seed,
-                    "location_code": int(location_code),
+                    "location_code": location_code,
                     "client": "chrome",
                 }
                 if language_code:
@@ -819,7 +827,7 @@ def discover():
             for seed in seeds:
                 task = {
                     "keywords": [seed],
-                    "location_code": int(location_code),
+                    "location_code": location_code,
                     "type": "web",
                     "time_range": "past_12_months",
                     "item_types": ["google_trends_queries_list"],
@@ -855,7 +863,7 @@ def discover():
             for seed in seeds:
                 task = {
                     "keyword": seed,
-                    "location_code": int(location_code),
+                    "location_code": location_code,
                     "depth": 10,
                     "people_also_ask_click_depth": 1,
                 }
