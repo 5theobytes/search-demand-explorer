@@ -139,9 +139,7 @@ def validate_dataforseo_response(data):
             for value in node:
                 validate_serp_node(value, context)
             return
-        if not isinstance(node, dict):
-            return
-
+        # Root records and children are checked before recursion.
         node_type = node.get("type") or context
         if node_type == "organic" and "extended_people_also_search" in node:
             extended = node["extended_people_also_search"]
@@ -216,11 +214,8 @@ def validate_dataforseo_response(data):
             items = result_item.get("items")
             if items is None:
                 continue
-            if not isinstance(items, list):
-                invalid("DataForSEO returned an invalid array for items")
+            # validate_serp_node already checked the list and each record.
             for item in items:
-                if not isinstance(item, dict):
-                    invalid("DataForSEO returned an invalid record in items")
                 validate_volume(item)
                 for field in ("keyword_info", "keyword_data"):
                     value = item.get(field)
@@ -381,7 +376,7 @@ def score_label(value):
 def google_ads_row(item, source="google_ads", seed=""):
     return {
         "keyword": item.get("keyword", ""),
-        "volume": item.get("search_volume") or 0,
+        "volume": item.get("search_volume"),
         "source": source,
         "seed": seed,
         "kind": "query",
@@ -394,7 +389,7 @@ def labs_row(item, source, seed=""):
     info = item.get("keyword_info") or (item.get("keyword_data") or {}).get("keyword_info") or {}
     return {
         "keyword": item.get("keyword", "") or (item.get("keyword_data") or {}).get("keyword", ""),
-        "volume": info.get("search_volume") or 0,
+        "volume": info.get("search_volume"),
         "source": source,
         "seed": seed,
         "kind": "query",
@@ -427,8 +422,11 @@ def dedupe_rows(rows, deadline=None):
             cur["sources"].append(row["source"])
         if row.get("seed") and row["seed"] not in cur["seeds"]:
             cur["seeds"].append(row["seed"])
-        if (row.get("volume") or 0) > (cur.get("volume") or 0):
-            cur["volume"] = row.get("volume") or 0
+        if row.get("seed_batch"):
+            cur["seed_batch"] = row["seed_batch"]
+        volume = row.get("volume")
+        if volume is not None and (cur.get("volume") is None or volume > cur["volume"]):
+            cur["volume"] = volume
         raw_score = row.get("score")
         row_score = numeric_score(raw_score)
         if row_score is not None:
@@ -447,7 +445,7 @@ def serp_direction_rows(result, seed):
         if value:
             rows.append({
                 "keyword": value,
-                "volume": 0,
+                "volume": None,
                 "source": source,
                 "seed": seed,
                 "kind": kind,
@@ -645,6 +643,12 @@ def discover():
             )
         }), 400
 
+    # Every run follows the same source, batch and seed order. Resume only
+    # after explicit confirmation in the UI, with the original parameters.
+    start_at = body.get("start_at", 0)
+    if type(start_at) is not int or not 0 <= start_at <= expected_calls:
+        return jsonify({"error": "Invalid discovery starting position"}), 400
+
     rows = []
     costs = {}
     calls = {}
@@ -654,8 +658,11 @@ def discover():
     request_count = 0
     cost_complete = True
 
-    def discover_post(endpoint, payload):
+    def discover_post(source, endpoint, payload):
         nonlocal request_count, cost_complete
+        if request_count < start_at:
+            request_count += 1
+            return {"tasks": []}
         if request_count >= DISCOVERY_MAX_CALLS:
             raise DiscoveryBudgetReached("The DataForSEO request limit was reached; partial results are shown.")
         remaining = deadline - time.monotonic()
@@ -670,15 +677,23 @@ def discover():
             raise DiscoveryBudgetReached(
                 "DataForSEO returned an empty or invalid response; results are partial and the final cost is unknown."
             ) from exc
-        except aiohttp.ClientResponseError:
-            raise
+        except aiohttp.ClientResponseError as exc:
+            if not calls and not start_at:
+                raise
+            cost_complete = False
+            raise DiscoveryBudgetReached(
+                f"{source}: HTTP {exc.status}. Results are partial and the final cost is unknown. "
+                "Check charges before resuming."
+            ) from exc
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             cost_complete = False
             raise DiscoveryBudgetReached(
-                "DataForSEO timed out; results are partial and the final cost is unknown."
+                f"{source}: DataForSEO timed out; results are partial and the final cost is unknown."
             ) from exc
         if time.monotonic() >= deadline and not any("The discovery time limit was reached" in error for error in errors):
             errors.append("The discovery time limit was reached; available results are shown.")
+        costs[source] = costs.get(source, 0.0) + task_cost(data)
+        calls[source] = calls.get(source, 0) + 1
         return data
 
     def discovery_payload():
@@ -686,7 +701,9 @@ def discover():
         clean.sort(key=lambda r: (r.get("volume") or 0, r.get("score") or 0), reverse=True)
         if time.monotonic() >= processing_deadline and not any("Result processing reached the time limit" in error for error in errors):
             errors.append("Result processing reached the time limit; collected results are shown.")
+        completed = start_at + sum(calls.values())
         return {
+            "resume_at": completed if completed < expected_calls else None,
             "rows": clean[:limit],
             "raw_rows": len(rows),
             "cost": round(sum(costs.values()), 6),
@@ -698,10 +715,6 @@ def discover():
             "seed_count": len(seeds),
         }
 
-    def add_cost(source, data):
-        costs[source] = costs.get(source, 0.0) + task_cost(data)
-        calls[source] = calls.get(source, 0) + 1
-
     try:
         # Broad Google Ads expansion: up to 20 seed terms per paid task.
         if "google_ads" in sources:
@@ -710,8 +723,7 @@ def discover():
                 task = {"keywords": chunk, "location_code": location_code, "sort_by": "search_volume"}
                 if language_code:
                     task["language_code"] = language_code
-                data = discover_post("keywords_data/google_ads/keywords_for_keywords/live", [task])
-                add_cost("google_ads", data)
+                data = discover_post("google_ads", "keywords_data/google_ads/keywords_for_keywords/live", [task])
                 for api_task in data.get("tasks", []):
                     if api_task.get("status_code") != 20000:
                         errors.append("Google Ads: " + task_error(api_task))
@@ -731,15 +743,17 @@ def discover():
             }
             if language_code:
                 task["language_code"] = language_code
-            data = discover_post("dataforseo_labs/google/keyword_ideas/live", [task])
-            add_cost("labs_ideas", data)
+            data = discover_post("labs_ideas", "dataforseo_labs/google/keyword_ideas/live", [task])
             for api_task in data.get("tasks", []):
                 if api_task.get("status_code") != 20000:
                     errors.append("Labs Ideas: " + task_error(api_task))
                     continue
                 for result in api_task.get("result") or []:
                     for item in result.get("items") or []:
-                        rows.append(labs_row(item, "labs_ideas", "multi-seed"))
+                        # The provider does not attribute an idea to one seed.
+                        row = labs_row(item, "labs_ideas")
+                        row["seed_batch"] = seeds
+                        rows.append(row)
 
         # Long tails that actually contain the seed phrase.
         if "labs_suggestions" in sources:
@@ -755,8 +769,7 @@ def discover():
                 }
                 if language_code:
                     task["language_code"] = language_code
-                data = discover_post("dataforseo_labs/google/keyword_suggestions/live", [task])
-                add_cost("labs_suggestions", data)
+                data = discover_post("labs_suggestions", "dataforseo_labs/google/keyword_suggestions/live", [task])
                 for api_task in data.get("tasks", []):
                     if api_task.get("status_code") != 20000:
                         errors.append(f"Suggestions ({seed}): " + task_error(api_task))
@@ -781,8 +794,7 @@ def discover():
                 }
                 if language_code:
                     task["language_code"] = language_code
-                data = discover_post("dataforseo_labs/google/related_keywords/live", [task])
-                add_cost("labs_related", data)
+                data = discover_post("labs_related", "dataforseo_labs/google/related_keywords/live", [task])
                 for api_task in data.get("tasks", []):
                     if api_task.get("status_code") != 20000:
                         errors.append(f"Related ({seed}): " + task_error(api_task))
@@ -803,8 +815,7 @@ def discover():
                 }
                 if language_code:
                     task["language_code"] = language_code
-                data = discover_post("serp/google/autocomplete/live/advanced", [task])
-                add_cost("autocomplete", data)
+                data = discover_post("autocomplete", "serp/google/autocomplete/live/advanced", [task])
                 for api_task in data.get("tasks", []):
                     if api_task.get("status_code") != 20000:
                         errors.append(f"Autocomplete ({seed}): " + task_error(api_task))
@@ -815,7 +826,7 @@ def discover():
                             if suggestion:
                                 rows.append({
                                     "keyword": suggestion,
-                                    "volume": 0,
+                                    "volume": None,
                                     "source": "autocomplete",
                                     "seed": seed,
                                     "kind": "query",
@@ -834,8 +845,7 @@ def discover():
                 }
                 if language_code:
                     task["language_code"] = language_code
-                data = discover_post("keywords_data/google_trends/explore/live", [task])
-                add_cost("trends", data)
+                data = discover_post("trends", "keywords_data/google_trends/explore/live", [task])
                 for api_task in data.get("tasks", []):
                     if api_task.get("status_code") != 20000:
                         errors.append(f"Trends ({seed}): " + task_error(api_task))
@@ -851,7 +861,7 @@ def discover():
                                     if query:
                                         rows.append({
                                             "keyword": query,
-                                            "volume": 0,
+                                            "volume": None,
                                             "source": "trends_" + bucket,
                                             "seed": seed,
                                             "kind": "query",
@@ -869,8 +879,7 @@ def discover():
                 }
                 if language_code:
                     task["language_code"] = language_code
-                data = discover_post("serp/google/organic/live/advanced", [task])
-                add_cost("serp", data)
+                data = discover_post("serp", "serp/google/organic/live/advanced", [task])
                 for api_task in data.get("tasks", []):
                     if api_task.get("status_code") != 20000:
                         errors.append(f"SERP ({seed}): " + task_error(api_task))
@@ -882,16 +891,8 @@ def discover():
     except DiscoveryBudgetReached as exc:
         errors.append(str(exc))
         return jsonify(discovery_payload())
-    except InvalidDataForSEOResponse:
-        cost_complete = False
-        errors.append(
-            "DataForSEO returned an empty or invalid response; partial results are shown and the final cost is unknown."
-        )
-        return jsonify(discovery_payload())
     except aiohttp.ClientResponseError as exc:
         return jsonify({"error": "DataForSEO HTTP error: " + str(exc.status)}), 502
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        return jsonify({"error": "Could not connect to DataForSEO"}), 502
 
 
 if __name__ == "__main__":

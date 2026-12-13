@@ -1,0 +1,10 @@
+{
+  "name": "search-demand-explorer-tests",
+  "private": true,
+  "scripts": { "test": "node tests/browser.cjs" },
+  "devDependencies": {
+    "istanbul-lib-coverage": "3.2.2",
+    "istanbul-lib-instrument": "6.0.3",
+    "playwright": "1.62.1"
+  }
+}

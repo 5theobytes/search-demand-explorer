@@ -50,3 +50,48 @@ The repository includes a Vercel configuration. Import it into Vercel to deploy.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Partial results and costs
+
+If discovery stops after a paid request, the table keeps the available results.
+The status shows the accounted cost and flags an unknown final charge. Check
+the provider before confirming **Resume unfinished requests**. It continues
+at the first unfinished request, even within a multi-seed source. Nothing
+retries automatically. Editing the inputs, checking volume, changing credentials
+or reloading starts a new run. The resume position lives only in the current page.
+
+Unknown search volumes appear as a dash and export to an empty CSV field.
+A measured zero stays zero. Labs Ideas retains the entire input batch and
+labels it separately from known single-seed matches.
+
+## Offline tests and coverage
+
+Use the activated Python environment above and Node.js 22 or newer. Install
+test dependencies and a browser once.
+
+```bash
+python -m pip install -r requirements.txt -r requirements-dev.txt
+npm ci
+npx playwright install chromium
+```
+
+Run from the project root.
+
+```bash
+python -m coverage run -m pytest -q
+python -m coverage report -m
+npm test
+```
+
+If Chromium is already installed, set `CHROMIUM_PATH` to its executable
+instead of installing a second copy. Use `PYTHON` to select the Python
+executable for the browser tests if needed.
+
+The Python suite checks Flask routes, the HTTP adapters, validation, costs
+and request order with local replies. The browser suite renders the Flask
+template in Chromium and intercepts every request. It checks the downloaded
+CSV, basket, credentials, catalog and explicit resume flow. Service worker
+events run against an in-memory cache. No real credentials or paid calls
+are required. The coverage gates require 100% of application lines and
+branches, plus JavaScript statements and functions, including HTML event
+handlers and the service worker.

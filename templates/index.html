@@ -62,8 +62,8 @@ button,input,textarea,select{font:inherit}button{cursor:pointer}.top{position:st
     </div>
 
     <div class="row" style="margin-top:12px">
-      <button class="btn primary" onclick="getVolume()">Check volume</button>
-      <button class="btn" onclick="discoverKeywords()">Discover keywords</button>
+      <button class="btn primary" id="volumeBtn" onclick="getVolume()">Check volume</button>
+      <button class="btn" id="discoverBtn" onclick="discoverKeywords()">Discover keywords</button>
       <span class="spacer"></span>
       <button class="btn ghost" onclick="exportCurrent()">CSV</button>
     </div>
@@ -172,12 +172,49 @@ async function loadCountryCatalog(){
   }
 }
 
+let pendingRun=null;
+function resetDiscovery(){
+  pendingRun=null;
+  qs('discoverBtn').textContent='Discover keywords';
+}
+document.querySelector('main').addEventListener('input',event=>{
+  if(!event.target.closest('#resultsCard'))resetDiscovery()
+});
+function setBusy(busy){
+  document.querySelectorAll('main > section:first-child input, main select, #keywords, #volumeBtn, #discoverBtn, header button, #secretModal button')
+    .forEach(control=>{control.disabled=busy});
+}
 async function getVolume(){
   if(!credsOk())return;
   const keywords=currentKeywords(),ctx=currentCtx();
   if(!ctx.location_code)return status('Select a country','err');if(!keywords.length)return status('Enter seed keywords','err');
-  status('Checking volume…');
-  try{const d=await callApi('/api/volume',{login:secrets.login,password:secrets.password,keywords,...ctx});rows=d.rows||[];selected=new Set();renderResults('Volume',d);status('Done · cost $'+Number(d.cost||0).toFixed(4),'ok')}catch(e){status(e.message,'err')}
+  resetDiscovery();setBusy(true);status('Checking volume…');
+  try{const d=await callApi('/api/volume',{login:secrets.login,password:secrets.password,keywords,...ctx});rows=d.rows||[];selected=new Set();renderResults('Volume',d);status('Done · cost $'+Number(d.cost||0).toFixed(4),'ok')}catch(e){status(e.message,'err')}finally{setBusy(false)}
+}
+
+// A resumed response contains only the newly completed provider calls.
+function combineDiscovery(previous,next,limit){
+  const merged=new Map();
+  for(const row of [...previous.rows,...next.rows]){
+    const key=JSON.stringify([row.keyword.trim().toLowerCase(),row.kind]);
+    const old=merged.get(key);
+    if(!old){merged.set(key,row);continue}
+    old.sources=[...new Set([...old.sources,...row.sources])];
+    old.seeds=[...new Set([...old.seeds,...row.seeds])];
+    old.seed_batch??=row.seed_batch;
+    old.score_label??=row.score_label;
+    for(const field of ['volume','score']){
+      if(row[field]!=null && (old[field]==null || row[field]>old[field]))old[field]=row[field]
+    }
+  }
+  next.rows=[...merged.values()].sort((a,b)=>(b.volume-a.volume)||(b.score-a.score)).slice(0,limit);
+  for(const [source,cost] of Object.entries(previous.costs)){
+    next.costs[source]=(next.costs[source]||0)+cost;
+  }
+  next.cost+=previous.cost;
+  next.raw_rows+=previous.raw_rows;
+  next.cost_complete=previous.cost_complete && next.cost_complete;
+  return next
 }
 
 async function discoverKeywords(){
@@ -186,47 +223,67 @@ async function discoverKeywords(){
   if(!ctx.location_code)return status('Select a country','err');if(!keywords.length)return status('Enter seed keywords','err');
   const sources=[...document.querySelectorAll('.src:checked')].map(x=>x.value);
   if(!sources.length)return status('Select at least one source','err');
+  const params={keywords,sources,limit:Number(qs('maxResults').value)||500,
+    related_depth:Number(qs('relatedDepth').value)||1,...ctx};
+  const key=JSON.stringify(params);
+  const previous=pendingRun?.key===key?pendingRun.data:null;
+  if(previous&&!confirm('Check provider charges first. Resume unfinished requests? They may incur additional charges.'))return;
+  setBusy(true);
   status('Discovering keywords from '+sources.length+' sources…');
   try{
-    const d=await callApi('/api/discover',{
-      login:secrets.login,password:secrets.password,keywords,
-      sources,limit:Number(qs('maxResults').value)||500,
-      related_depth:Number(qs('relatedDepth').value)||1,...ctx
-    });
+    const d=await callApi('/api/discover',{...secrets,...params,start_at:previous?.resume_at??0});
+    if(previous)combineDiscovery(previous,d,Math.max(10,Math.min(5000,params.limit)));
+    resetDiscovery();
+    if(d.resume_at!=null){
+      pendingRun={key,data:d};
+      qs('discoverBtn').textContent='Resume unfinished requests';
+    }
     rows=d.rows||[];selected=new Set();renderResults('Search directions',d);
-const breakdown=Object.entries(d.costs||{}).map(([k,v])=>k+' $'+Number(v).toFixed(4)).join(' · ');
+    const breakdown=Object.entries(d.costs||{}).map(([k,v])=>k+' $'+Number(v).toFixed(4)).join(' · ');
     const errors=d.errors||[];
     const details=errors.slice(0,2).map(x=>String(x).slice(0,120)).join(' · ');
     const warn=errors.length?' · warnings ('+errors.length+'): '+details+(errors.length>2?' …':''):'';
     const costText=d.cost_complete===false?'accounted cost $'+Number(d.cost||0).toFixed(4)+' (final cost unknown)':'cost $'+Number(d.cost||0).toFixed(4);
     status('Done: '+rows.length+' unique out of '+Number(d.raw_rows||rows.length)+' · '+costText+(breakdown?' · '+breakdown:'')+warn,errors.length?'warn':'ok')
-  }catch(e){status(e.message,'err')}
+  }catch(e){status(e.message,'err')}finally{setBusy(false)}
 }
 
+function displayVolume(value){return value==null?'—':Number(value).toLocaleString('en-US')}
+function seedText(row,separator){
+  const direct=(row.seeds||[row.seed]).filter(Boolean);
+  if(row.seed_batch?.length)direct.push('Batch (individual seed unknown): '+row.seed_batch.join(separator));
+  return direct.join(separator)
+}
 function renderResults(title,d){
   qs('resultsCard').style.display='block';
   qs('resultTitle').textContent=title;
   qs('resultMeta').textContent=d.seed_count?('seeds: '+d.seed_count):'';
   qs('allResults').checked=false;
   qs('tbody').innerHTML=rows.map((r,i)=>'<tr>'+
-    '<td><input type="checkbox" '+(selected.has(i)?'checked':'')+' onchange="toggleResult('+i+',this.checked)"></td>'+
+    '<td><input type="checkbox" onchange="toggleResult('+i+',this.checked)"></td>'+
     '<td>'+(i+1)+'</td>'+
     '<td>'+esc(r.keyword)+'</td>'+
     '<td>'+esc((r.sources||[r.source]).filter(Boolean).join(', '))+'</td>'+
-    '<td>'+esc((r.seeds||[r.seed]).filter(Boolean).join(' | '))+'</td>'+
+    '<td>'+esc(seedText(r,' | '))+'</td>'+
     '<td>'+esc(r.kind||'query')+'</td>'+
-    '<td class="vol">'+Number(r.volume||0).toLocaleString('en-US')+'</td>'+
+    '<td class="vol">'+displayVolume(r.volume)+'</td>'+
     '<td>'+(r.score==null?esc(r.score_label||'—'):esc(r.score))+'</td>'+
   '</tr>').join('');
 }
-function toggleResult(i,on){on?selected.add(i):selected.delete(i)}
-function toggleAllResults(on){selected=on?new Set(rows.map((_,i)=>i)):new Set();renderResults(qs('resultTitle').textContent,{})}
+function toggleResult(i,on){
+  on?selected.add(i):selected.delete(i);
+  qs('allResults').checked=selected.size===rows.length;
+}
+function toggleAllResults(on){
+  selected=on?new Set(rows.map((_,i)=>i)):new Set();
+  qs('tbody').querySelectorAll('input').forEach(input=>{input.checked=on});
+}
 
 function basket(){try{return JSON.parse(localStorage.getItem('keyword-basket')||'[]')}catch(_){return[]}}
 function saveBasket(v){localStorage.setItem('keyword-basket',JSON.stringify(v));renderBasket();updateBasketCount()}
 function mergeIntoBasket(items){
   const map=new Map(basket().map(x=>[String(x.keyword).toLowerCase(),x]));
-  for(const x of items){const k=String(x.keyword).trim().toLowerCase();if(!k)continue;if(!map.has(k)||(x.volume||0)>(map.get(k).volume||0))map.set(k,{keyword:x.keyword,volume:x.volume||0,selected:false})}
+  for(const x of items){const k=String(x.keyword).trim().toLowerCase();if(!k)continue;if(!map.has(k)||(x.volume??-1)>(map.get(k).volume??-1))map.set(k,{keyword:x.keyword,volume:x.volume??null,selected:false})}
   saveBasket([...map.values()].sort((a,b)=>(b.volume||0)-(a.volume||0)))
 }
 function addSelectedToBasket(){if(!selected.size)return;mergeIntoBasket([...selected].map(i=>rows[i]).filter(Boolean));openBasket()}
@@ -235,7 +292,7 @@ function updateBasketCount(){qs('basketCount').textContent=basket().length}
 function openBasket(){renderBasket();qs('basket').classList.add('open');qs('backdrop').classList.add('open')}
 function closeBasket(){qs('basket').classList.remove('open');qs('backdrop').classList.remove('open')}
 function renderBasket(){
-  const arr=basket();qs('basketList').innerHTML=arr.length?arr.map((x,i)=>'<div class="basket-item"><input type="checkbox" '+(x.selected?'checked':'')+' onchange="basketSelect('+i+',this.checked)"><span>'+esc(x.keyword)+'</span><span class="vol">'+Number(x.volume||0).toLocaleString('en-US')+'</span><button class="btn danger" onclick="removeBasketIndex('+i+')">✕</button></div>').join(''):'<p class="tiny">The basket is empty.</p>';updateBasketCount()
+  const arr=basket();qs('basketList').innerHTML=arr.length?arr.map((x,i)=>'<div class="basket-item"><input type="checkbox" '+(x.selected?'checked':'')+' onchange="basketSelect('+i+',this.checked)"><span>'+esc(x.keyword)+'</span><span class="vol">'+displayVolume(x.volume)+'</span><button class="btn danger" onclick="removeBasketIndex('+i+')">✕</button></div>').join(''):'<p class="tiny">The basket is empty.</p>';updateBasketCount()
 }
 function basketSelect(i,on){const arr=basket();if(arr[i])arr[i].selected=on;saveBasket(arr)}
 function removeBasketIndex(i){const arr=basket();arr.splice(i,1);saveBasket(arr)}
@@ -244,7 +301,7 @@ function clearBasket(){if(confirm('Clear the working basket?'))saveBasket([])}
 function dedupeBasket(){mergeIntoBasket(basket())}
 function useSelectedAsSeeds(){
   const arr=basket(),picked=arr.filter(x=>x.selected),use=picked.length?picked:arr;if(!use.length)return;
-  qs('keywords').value=use.map(x=>x.keyword).join('\n');closeBasket();window.scrollTo({top:0,behavior:'smooth'});status('Seed keywords loaded: '+use.length,'ok')
+  resetDiscovery();qs('keywords').value=use.map(x=>x.keyword).join('\n');closeBasket();window.scrollTo({top:0,behavior:'smooth'});status('Seed keywords loaded: '+use.length,'ok')
 }
 
 function exportCurrent(){
@@ -252,9 +309,9 @@ function exportCurrent(){
   const lines=[['Keyword','Sources','Seeds','Type','Volume','Score'],...rows.map(r=>[
     r.keyword,
     (r.sources||[r.source]).filter(Boolean).join('|'),
-    (r.seeds||[r.seed]).filter(Boolean).join('|'),
+    seedText(r,'|'),
     r.kind||'query',
-    r.volume||0,
+    r.volume??'',
     r.score??r.score_label??''
   ])].map(a=>a.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(','));
   const blob=new Blob(['\ufeff'+lines.join('\r\n')],{type:'text/csv;charset=utf-8'});
@@ -263,8 +320,8 @@ function exportCurrent(){
 
 function openSecrets(){qs('secretModal').classList.add('open');qs('dfsLogin').value=secrets.login;qs('dfsPassword').value=secrets.password}
 function closeSecrets(){qs('secretModal').classList.remove('open')}
-function useForSession(){secrets={login:qs('dfsLogin').value.trim(),password:qs('dfsPassword').value};sessionStorage.setItem('dfs-session',JSON.stringify(secrets));sstatus('Saved only for this tab','ok');setTimeout(closeSecrets,350);loadCountryCatalog()}
-function forgetSecrets(){secrets={login:'',password:''};sessionStorage.removeItem('dfs-session');qs('dfsLogin').value='';qs('dfsPassword').value='';catalogRequest++;restoreCountryFallback();sstatus('Credentials cleared','ok')}
+function useForSession(){resetDiscovery();secrets={login:qs('dfsLogin').value.trim(),password:qs('dfsPassword').value};sessionStorage.setItem('dfs-session',JSON.stringify(secrets));sstatus('Saved only for this tab','ok');setTimeout(closeSecrets,350);loadCountryCatalog()}
+function forgetSecrets(){resetDiscovery();secrets={login:'',password:''};sessionStorage.removeItem('dfs-session');qs('dfsLogin').value='';qs('dfsPassword').value='';catalogRequest++;restoreCountryFallback();sstatus('Credentials cleared','ok')}
 
 (function init(){try{const s=JSON.parse(sessionStorage.getItem('dfs-session')||'null');if(s)secrets=s}catch(_){}syncLang();updateBasketCount();if(!secrets.login||!secrets.password)openSecrets();else loadCountryCatalog();if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{})})();
 </script>
